@@ -1,11 +1,8 @@
 import numpy as np
 import pandas as pd
 
-file_path = "FRA_maize_data.xlsx"
-df = pd.read_excel(file_path)
-
 WORKBOOK = "FRA_maize_data.xlsx"
-RESULTS = "FRA_maize_results.xlsx"
+RESULTS = "FRA_model_results.xlsx"
 HORIZON = 8
 PATHS = 6000
 SEED = 11
@@ -78,7 +75,7 @@ def step(stock, harvest, forecast, requirement, capacity, policy, par):
     held = stock + bought
     own, rented = np.minimum(held, capacity), np.maximum(0, held - capacity)
     loss = par["loss_own"] * own + par["loss_rent"] * rented
-    holding = par["hold"] * own + (par["hold" ] + par["rent_extra"]) * rented
+    holding = par["hold"] * own + (par["hold"] + par["rent_extra"]) * rented
     after_loss = held - loss
     need = np.maximum(0, requirement - (harvest - bought) - par["other_supply"] * requirement)
     released = np.minimum(after_loss, need)
@@ -113,7 +110,7 @@ def cheapest(target_prob, par, shocks):
     best = None
     for reserve in GRID_R:
         result = simulate((reserve, 0.0, 0.0), par, shocks)
-        if result["shortage_prob"] <= target_prob and (best is None or result["mean_cost" ] < best[1]["mean_cost"]):
+        if result["shortage_prob"] <= target_prob and (best is None or result["mean_cost"] < best[1]["mean_cost"]):
             best = ((reserve, 0.0, 0.0), result)
     return best
 
