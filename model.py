@@ -52,11 +52,12 @@ def build_case(params, case="base", large_import_cap=False, hold_scale=1.0):
 def calibrate(series):
     surplus = series[series.cfs > series.req]
     stock = series.bought + series.carry
-    cleared = ((stock - series.carry.shift(-1)) / np.maximum(stock - 5e5, 1)).where(stock > 5e5).clip(0, 1)
+    drawn = ((stock - series.carry.shift(-1)) / np.maximum(stock - 5e5, 1)).where(stock > 5e5).clip(0, 1)
     return dict(
         log_ratio=series.log_ratio.values,
         price_support=float((surplus.bought / surplus.cfs).mean()),
-        clearing=float(cleared.mean()),
+        drawdown=float(drawn.mean()),
+        surplus_years=int(len(surplus)),
         forecast_sd=0.04,
     )
 
@@ -70,7 +71,7 @@ class Shocks:
 
 
 def step(stock, harvest, forecast, requirement, capacity, policy, par):
-    target, support, clearing = policy
+    target, support, drawdown = policy
     bought = np.minimum(np.maximum(0, target - stock) + support * harvest * (forecast > requirement), par["max_buy_share"] * harvest)
     held = stock + bought
     own, rented = np.minimum(held, capacity), np.maximum(0, held - capacity)
@@ -79,13 +80,14 @@ def step(stock, harvest, forecast, requirement, capacity, policy, par):
     after_loss = held - loss
     need = np.maximum(0, requirement - (harvest - bought) - par["other_supply"] * requirement)
     released = np.minimum(after_loss, need)
-    cleared = clearing * np.maximum(0, after_loss - released - target)
+    drawn_down = drawdown * np.maximum(0, after_loss - released - target)
     remaining = need - released
     imports = np.minimum(remaining, par["import_cap"])
     unmet = np.maximum(0, remaining - (1 - par["import_delay"]) * imports)
-    next_stock = after_loss - released - cleared
+    next_stock = after_loss - released - drawn_down
     financing = par["finance_premium"] * np.maximum(0, bought - par["buy_budget"])
-    cash = bought - par["sale_ratio"] * (released + cleared) + holding + par["import_cost"] * imports + financing
+    recovery = par["sale_ratio"] if par.get("drawdown_recovery") is None else par["drawdown_recovery"]
+    cash = bought - par["sale_ratio"] * released - recovery * drawn_down + holding + par["import_cost"] * imports + financing
     cost = cash - par["sale_ratio"] * (next_stock - stock)
     return dict(stock=next_stock, cost=cost, cash=cash, unmet=unmet, bought=bought, rented=rented, imports=imports)
 
@@ -103,7 +105,7 @@ def simulate(policy, par, shocks):
     flat = np.sort(costs.ravel())
     worst = flat[-max(1, int(0.05 * flat.size)):]
     return dict(mean_cost=costs.mean(), tail_cost=worst.mean(), peak_cash=np.percentile(cash.max(axis=0), 95),
-                shortage_prob=(unmet > 0).mean(), unmet_kt=unmet.mean() / 1e3)
+                shortage_prob=(unmet > 0).mean(), path_shortage_prob=(unmet > 0).any(axis=0).mean(), unmet_kt=unmet.mean() / 1e3)
 
 
 def cheapest(target_prob, par, shocks):
@@ -113,6 +115,46 @@ def cheapest(target_prob, par, shocks):
         if result["shortage_prob"] <= target_prob and (best is None or result["mean_cost"] < best[1]["mean_cost"]):
             best = ((reserve, 0.0, 0.0), result)
     return best
+
+
+def smallest_feasible(target_prob, par, shocks):
+    for reserve in GRID_R:
+        if simulate((reserve, 0.0, 0.0), par, shocks)["shortage_prob"] <= target_prob:
+            return reserve
+    return np.nan
+
+
+def drawdown_sensitivity(par, cal, shocks, shares=(0.3, 0.5, None, 1.0)):
+    rows = []
+    for share in shares:
+        share = cal["drawdown"] if share is None else share
+        out = simulate((5e5, cal["price_support"], share), par, shocks)
+        rows.append(dict(drawdown_share=round(share, 2), **out))
+    return pd.DataFrame(rows)
+
+
+def recovery_sensitivity(par, cal, shocks, shares=(1.0, 0.5, 0.0)):
+    rows = []
+    for share in shares:
+        case = {**par, "drawdown_recovery": share * par["sale_ratio"]}
+        out = simulate((5e5, cal["price_support"], cal["drawdown"]), case, shocks)
+        rows.append(dict(recovery_share_of_sale_price=share, **out))
+    return pd.DataFrame(rows)
+
+
+def shortage_clustering(reserve, par, shocks):
+    stock = np.full(shocks.paths, float(reserve))
+    unmet = []
+    for t in range(shocks.horizon):
+        harvest = par["requirement"] * np.exp(shocks.log_ratio[:, t])
+        forecast = harvest * np.exp(shocks.forecast[:, t])
+        out = step(stock, harvest, forecast, par["requirement"], par["capacity"], (reserve, 0.0, 0.0), par)
+        stock = out["stock"]
+        unmet.append(out["unmet"] > 0)
+    unmet = np.array(unmet)
+    previous, following = unmet[:-1], unmet[1:]
+    return dict(annual_probability=unmet.mean(), probability_after_shortage=following[previous].mean(),
+                independent_eight_year=1 - (1 - unmet.mean()) ** shocks.horizon, simulated_eight_year=unmet.any(axis=0).mean())
 
 
 def frontier(par, shocks, targets=(0.10, 0.05, 0.02)):
@@ -163,10 +205,10 @@ def run():
     shocks = Shocks(cal, PATHS, HORIZON, SEED)
 
     policies = {
-        "Fixed 300k": (3e5, 0.0, cal["clearing"]),
-        "Fixed 500k": (5e5, 0.0, cal["clearing"]),
-        "Fixed 1.0m": (1e6, 0.0, cal["clearing"]),
-        "FRA-like": (5e5, cal["price_support"], cal["clearing"]),
+        "Fixed 300k": (3e5, 0.0, cal["drawdown"]),
+        "Fixed 500k": (5e5, 0.0, cal["drawdown"]),
+        "Fixed 1.0m": (1e6, 0.0, cal["drawdown"]),
+        "FRA-like": (5e5, cal["price_support"], cal["drawdown"]),
     }
     comparison = pd.DataFrame([dict(policy=name, reserve=p[0], **simulate(p, par, shocks)) for name, p in policies.items()])
 
@@ -175,6 +217,7 @@ def run():
         best = cheapest(target, par, shocks)
         curve_rows.append(dict(target=target, reserve=best[0][0], **best[1]) if best else dict(target=target, reserve=np.nan))
     curve = pd.DataFrame(curve_rows)
+    curve["smallest_feasible_reserve"] = [smallest_feasible(t, par, shocks) for t in TARGETS]
 
     cases = [("base", "base", False, 1.0), ("cheap parameters", "cheap", False, 1.0), ("costly parameters", "costly", False, 1.0),
              ("import cap 1.5m t", "base", True, 1.0), ("holding cost x0.5", "base", False, 0.5), ("holding cost x2", "base", False, 2.0)]
@@ -188,6 +231,9 @@ def run():
     sensitivity = pd.DataFrame(sensitivity_rows)
 
     reserve_frontier = frontier(par, shocks)
+    drawdown_table = drawdown_sensitivity(par, cal, shocks)
+    recovery_table = recovery_sensitivity(par, cal, shocks)
+    clustering = pd.DataFrame([dict(reserve=r, **shortage_clustering(r, par, shocks)) for r in (250000, 1850000)])
     exclusion, no_reserve_without = exclusion_test(series, par, cal)
     exclusion.insert(1, "reserve_full_record", curve["reserve"].values)
     full_no_reserve = simulate((0.0, 0.0, 0.0), par, shocks)["shortage_prob"]
@@ -195,7 +241,7 @@ def run():
     history = replay(chosen[0], series, par) if chosen else pd.DataFrame()
 
     print("Other supply share (low, base, high):", tuple(round(v, 3) for v in params["other_supply"]))
-    print(f"Price support share {cal['price_support']:.2f}, clearing share {cal['clearing']:.2f}")
+    print(f"Price support share {cal['price_support']:.2f}, drawdown share {cal['drawdown']:.2f}")
     print(f"Costs are in tonnes at floor price; multiply by {FLOOR_PRICE_PER_TONNE:,} for kwacha")
     print("\nPolicies\n", comparison.round(3).to_string(index=False))
     print("\nCheapest policy by reliability target\n", curve.round(3).to_string(index=False))
@@ -203,6 +249,10 @@ def run():
     print("\nReserve needed by target and other supply (blank = not reachable up to 2.5 million t)\n", reserve_frontier.to_string(index=False))
     print("\nSensitivity: reserve needed with and without the 2023/24 drought in the harvest record\n", exclusion.round(3).to_string(index=False))
     print(f"Shortage probability with no reserve: {full_no_reserve:.3f} (full record), {no_reserve_without:.3f} (without 2023/24)")
+    print("\nFRA-like policy under different drawdown shares\n", drawdown_table.round(3).to_string(index=False))
+    print("\nFRA-like policy when drawn-down stock earns less than the sale price\n", recovery_table.round(3).to_string(index=False))
+    print("\nClustering of shortages (independent harvests, carried-over stocks)\n", clustering.round(3).to_string(index=False))
+    print(f"Seasons with production above requirement (basis of the price support share): {cal['surplus_years']}")
     print("\nReplay\n", history.round(0).to_string(index=False))
 
     with pd.ExcelWriter(RESULTS) as writer:
@@ -211,6 +261,9 @@ def run():
         sensitivity.to_excel(writer, sheet_name="Sensitivity", index=False)
         reserve_frontier.to_excel(writer, sheet_name="Frontier", index=False)
         exclusion.to_excel(writer, sheet_name="Exclusion test", index=False)
+        drawdown_table.to_excel(writer, sheet_name="Drawdown sensitivity", index=False)
+        recovery_table.to_excel(writer, sheet_name="Recovery sensitivity", index=False)
+        clustering.to_excel(writer, sheet_name="Clustering", index=False)
         history.to_excel(writer, sheet_name="Replay", index=False)
 
 
